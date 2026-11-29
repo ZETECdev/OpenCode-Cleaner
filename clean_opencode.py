@@ -25,6 +25,10 @@ SAFETY
     - It shows the whole plan and asks before deleting anything.
     - It refuses to run while OpenCode (or its Bun server) is running,
       unless --force is used.
+    - Resilient mode: any single failure (a broken snapshot repo, a locked
+      file, a missing table, ...) is reported as a warning and SKIPPED.
+      The script finishes every other step and shows a summary instead of
+      dying, and the window stays open so the messages can be read.
 
 NON-INTERACTIVE MODE (optional)
     python clean_opencode.py                              # dry run, deletes nothing
@@ -49,6 +53,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 try:  # make sure Windows consoles print accents/symbols fine
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -203,6 +208,43 @@ def end_dots() -> None:
     _TICK["last"] = 0.0
 
 
+def warn(msg: str) -> None:
+    """A non-fatal problem: it is reported, then the script continues with the rest."""
+    log("  ! %s" % msg)
+
+
+def safe_getsize(path: str) -> int:
+    """File size, or 0 when the file cannot be read (locked, deleted, ...)."""
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def existing_tables(cur: sqlite3.Cursor) -> set[str]:
+    """Names of the tables that really exist in opencode.db (schema-proofing)."""
+    try:
+        return {row[0] for row in cur.execute(
+            "select name from sqlite_master where type='table'").fetchall()}
+    except Exception:
+        return set()
+
+
+def pause_before_exit(text: str = "Press any key to close...") -> None:
+    """Keep the window open so the message above can actually be read."""
+    try:
+        if wait_key(text):
+            return
+    except KeyboardInterrupt:
+        return
+    except Exception:
+        pass
+    try:
+        input(text)
+    except Exception:
+        pass
+
+
 def open_ro(path: str) -> sqlite3.Connection:
     """Read-only SQLite connection that waits politely on locks."""
     con = sqlite3.connect(
@@ -282,12 +324,20 @@ def ensure_preflight(data_dir: str, force: bool, interactive: bool) -> bool:
 
 
 def read_open_sessions(drafts_path: str) -> tuple[list[str], dict]:
-    """Ids of the desktop tabs that are open + their titles/directories."""
+    """Ids of the desktop tabs that are open + their titles/directories.
+
+    Never raises: on any problem it warns and returns ([], {}), so the run
+    can continue (the wizard already warns that only hand-typed ids are kept).
+    """
     if not os.path.isfile(drafts_path):
         return [], {}
-    con = sqlite3.connect(
-        "file:%s?mode=ro" % drafts_path.replace("\\", "/"), uri=True, timeout=30
-    )
+    try:
+        con = sqlite3.connect(
+            "file:%s?mode=ro" % drafts_path.replace("\\", "/"), uri=True, timeout=30
+        )
+    except Exception as exc:
+        warn("could not open drafts.sqlite (%s); no open tabs will be protected" % exc)
+        return [], {}
     try:
         rows: list = []
         info: dict = {}
@@ -306,8 +356,15 @@ def read_open_sessions(drafts_path: str) -> tuple[list[str], dict]:
                     continue
                 if isinstance(data, dict):
                     info.update(data)
+    except Exception as exc:
+        warn("could not read open tabs from drafts.sqlite (%s); none will be protected"
+             % exc)
+        return [], {}
     finally:
-        con.close()
+        try:
+            con.close()
+        except Exception:
+            pass
     sessions = [t["sessionId"] for t in rows if t.get("type") == "session"]
     titles = {}
     for key, value in info.items():
@@ -330,7 +387,10 @@ def dir_size(path: str) -> tuple[int, int]:
 
 def force_remove(path: str) -> None:
     """Windows: loose git objects are read-only."""
-    os.chmod(path, 0o666)
+    try:
+        os.chmod(path, 0o666)
+    except OSError:
+        pass  # best effort: the remove below decides
     os.remove(path)
 
 
@@ -338,16 +398,20 @@ def force_remove(path: str) -> None:
 # protected conversations
 # --------------------------------------------------------------------------- #
 def protect_set(cur: sqlite3.Cursor, keep: list[str]) -> set[str]:
-    """Kept ids + ancestors + fork sources."""
+    """Kept ids + ancestors + fork sources. A single bad row never kills the run."""
     protected: set[str] = set()
     pending = list(keep)
     while pending:
         sid = pending.pop()
         if sid in protected:
             continue
-        row = cur.execute(
-            "select parent_id, fork_session_id from session_v2 where id=?", (sid,)
-        ).fetchone()
+        try:
+            row = cur.execute(
+                "select parent_id, fork_session_id from session_v2 where id=?", (sid,)
+            ).fetchone()
+        except Exception as exc:
+            warn("cannot read family of %s (%s); skipped" % (sid, exc))
+            continue
         if not row:
             continue
         protected.add(sid)
@@ -355,25 +419,35 @@ def protect_set(cur: sqlite3.Cursor, keep: list[str]) -> set[str]:
             if ref:
                 pending.append(ref)
     if keep:
-        marks = ",".join("?" * len(keep))
-        for (src,) in cur.execute(
-            "select distinct fork_session_id from session_v2 "
-            "where fork_session_id is not null and id in (%s)" % marks,
-            keep,
-        ):
-            if src and src not in protected:
-                protected.add(src)
+        try:
+            marks = ",".join("?" * len(keep))
+            for (src,) in cur.execute(
+                "select distinct fork_session_id from session_v2 "
+                "where fork_session_id is not null and id in (%s)" % marks,
+                keep,
+            ):
+                if src and src not in protected:
+                    protected.add(src)
+        except Exception as exc:
+            warn("cannot read fork sources (%s); continuing" % exc)
     return protected
 
 
 def lookup_sessions(cur: sqlite3.Cursor, ids: list[str]) -> list[tuple[str, str, str]]:
     out = []
+    failed = 0
     for sid in ids:
-        row = cur.execute(
-            "select coalesce(title,''), directory from session_v2 where id=?", (sid,)
-        ).fetchone()
+        try:
+            row = cur.execute(
+                "select coalesce(title,''), directory from session_v2 where id=?", (sid,)
+            ).fetchone()
+        except Exception:
+            failed += 1
+            continue
         if row:
             out.append((sid, row[0], row[1]))
+    if failed:
+        warn("could not read %d session record(s)" % failed)
     return out
 
 
@@ -407,10 +481,15 @@ def protected_tool_refs(cur: sqlite3.Cursor, protected: set[str], known: set[str
         return referenced
     target = len(known)
     for sid in protected:
-        for (data,) in cur.execute(
-            "select data from session_message where session_id=?", (sid,)
-        ):
-            if "tool_" not in data:
+        try:
+            rows = cur.execute(
+                "select data from session_message where session_id=?", (sid,)
+            ).fetchall()
+        except Exception as exc:
+            warn("tool-output scan skipped for %s (%s)" % (sid, exc))
+            continue
+        for (data,) in rows:
+            if not isinstance(data, str) or "tool_" not in data:
                 continue
             for token in TOOL_ID_RE.findall(data):
                 if token in known:
@@ -442,32 +521,48 @@ def chunks(seq, size=400):
 
 def apply_history(cur: sqlite3.Cursor, selected: list, purge_sessions: bool) -> None:
     ids = [s[0] for s in selected]
-    actions = [("session_message", "session_id", "delete from %s where %s in (%s)")]
+    wanted = [("session_message", "session_id")]
     if purge_sessions:
-        actions.append(("session_inbox", "session_id", "delete from %s where %s in (%s)"))
-        actions.append(("session_pending", "session_id", "delete from %s where %s in (%s)"))
-        actions.append(("session_v2", "id", "delete from %s where %s in (%s)"))
+        wanted.append(("session_inbox", "session_id"))
+        wanted.append(("session_v2", "id"))
+        # NOTE: older versions also deleted from "session_pending", but that
+        # table does not exist in current opencode.db. Only tables that really
+        # exist are touched; the rest are reported and skipped.
+    present = existing_tables(cur)
+    if present:
+        for table, _column in wanted:
+            if table not in present:
+                warn("table %s does not exist in this database; skipped" % table)
+    actions = [(t, c) for t, c in wanted if not present or t in present]
     for batch in chunks(ids):
         marks = ",".join("?" * len(batch))
-        for table, column, sql in actions:
-            cur.execute(sql % (table, column, marks), batch)
+        for table, column in actions:
+            try:
+                cur.execute("delete from %s where %s in (%s)" % (table, column, marks),
+                            batch)
+            except Exception as exc:
+                warn("delete from %s failed (%s); continuing with the rest" % (table, exc))
 
 
 # --------------------------------------------------------------------------- #
 # tool outputs
 # --------------------------------------------------------------------------- #
 def tool_files(out_dir: str) -> list[str]:
-    if not os.path.isdir(out_dir):
+    try:
+        if not os.path.isdir(out_dir):
+            return []
+        return [
+            f for f in os.listdir(out_dir) if os.path.isfile(os.path.join(out_dir, f))
+        ]
+    except OSError as exc:
+        warn("cannot list tool-output folder (%s)" % exc)
         return []
-    return [
-        f for f in os.listdir(out_dir) if os.path.isfile(os.path.join(out_dir, f))
-    ]
 
 
 def plan_tool_output(out_dir: str, referenced: set):
     files = tool_files(out_dir)
     orphans = [os.path.join(out_dir, f) for f in files if f not in referenced]
-    return orphans, sum(os.path.getsize(p) for p in orphans), len(files)
+    return orphans, sum(safe_getsize(p) for p in orphans), len(files)
 
 
 # --------------------------------------------------------------------------- #
@@ -477,44 +572,69 @@ def snapshot_refs(cur: sqlite3.Cursor, protected: set[str]) -> set[str]:
     found: set[str] = set()
 
     def walk(node) -> None:
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == "snapshot" and isinstance(value, dict):
-                    for slot in ("start", "end"):
-                        val = value.get(slot)
-                        if isinstance(val, str) and len(val) == 40:
-                            found.add(val)
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
+        # Iterative on purpose: message JSON can nest deep enough to break a
+        # recursive walk (RecursionError), which must never kill the run.
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, dict):
+                for key, value in current.items():
+                    if key == "snapshot" and isinstance(value, dict):
+                        for slot in ("start", "end"):
+                            val = value.get(slot)
+                            if isinstance(val, str) and len(val) == 40:
+                                found.add(val)
+                    stack.append(value)
+            elif isinstance(current, list):
+                stack.extend(current)
 
     for sid in protected:
-        for (data,) in cur.execute(
-            "select data from session_message where session_id=?", (sid,)
-        ):
+        try:
+            rows = cur.execute(
+                "select data from session_message where session_id=?", (sid,)
+            ).fetchall()
+        except Exception as exc:
+            warn("snapshot scan skipped for %s (%s)" % (sid, exc))
+            continue
+        for (data,) in rows:
+            if not isinstance(data, str):
+                continue
             try:
                 walk(json.loads(data))
-            except ValueError:
-                pass
-        row = cur.execute("select revert from session_v2 where id=?", (sid,)).fetchone()
-        if row and row[0]:
+            except Exception:
+                pass  # not JSON / too deep: this message simply has no snapshots
+        try:
+            row = cur.execute("select revert from session_v2 where id=?", (sid,)).fetchone()
+        except Exception as exc:
+            warn("snapshot scan skipped for revert of %s (%s)" % (sid, exc))
+            continue
+        if row and isinstance(row[0], str) and row[0]:
             try:
                 walk(json.loads(row[0]))
-            except ValueError:
+            except Exception:
                 pass
     return found
 
 
 def snapshot_repos(snap_dir: str):
-    if not os.path.isdir(snap_dir):
+    try:
+        if not os.path.isdir(snap_dir):
+            return []
+        projects = sorted(os.listdir(snap_dir))
+    except OSError as exc:
+        warn("cannot list snapshot folder (%s)" % exc)
         return []
     out = []
-    for proj in sorted(os.listdir(snap_dir)):
+    for proj in projects:
         pdir = os.path.join(snap_dir, proj)
         if not os.path.isdir(pdir):
             continue
-        for sub in sorted(os.listdir(pdir)):
+        try:
+            subs = sorted(os.listdir(pdir))
+        except OSError as exc:
+            warn("cannot list %s (%s); skipped" % (pdir, exc))
+            continue
+        for sub in subs:
             repo = os.path.join(pdir, sub)
             if not os.path.isfile(os.path.join(repo, "config")):
                 continue
@@ -524,8 +644,9 @@ def snapshot_repos(snap_dir: str):
                     for line in fh:
                         if "worktree" in line and "=" in line:
                             worktree = line.split("=", 1)[1].strip()
-            except OSError:
-                pass
+            except OSError as exc:
+                warn("cannot read config of %s (%s)" % (repo, exc))
+                continue
             out.append((repo, worktree))
     return out
 
@@ -533,15 +654,22 @@ def snapshot_repos(snap_dir: str):
 def loose_objects(repo: str):
     base = os.path.join(repo, "objects")
     res = []
-    if not os.path.isdir(base):
+    try:
+        subs = os.listdir(base)
+    except OSError:
         return res
-    for sub in os.listdir(base):
+    for sub in subs:
         if len(sub) != 2:
             continue
         d = os.path.join(base, sub)
         if not os.path.isdir(d):
             continue
-        for name in os.listdir(d):
+        try:
+            names = os.listdir(d)
+        except OSError as exc:
+            warn("cannot list %s (%s); skipped" % (d, exc))
+            continue
+        for name in names:
             fp = os.path.join(d, name)
             if os.path.isfile(fp):
                 res.append((sub + name, fp))
@@ -555,47 +683,101 @@ def git_available() -> bool:
         return False
 
 
-def snapshot_plan(cur: sqlite3.Cursor, snap_dir: str, protected: set[str]):
-    hashes = snapshot_refs(cur, protected)
-    plan = []
-    for repo, worktree in snapshot_repos(snap_dir):
-        objs = loose_objects(repo)
-        label = worktree or repo
-        log("      analyzing %-52s objects=%d" % (label[:52], len(objs)))
-        roots = []
-        if hashes:
+def _git_cat_file_roots(repo: str, hashes: list[str], batch: int = 2000) -> list[str] | None:
+    """Hashes that really exist in this snapshot repo (chunked, with timeout).
+
+    None = git itself failed -> unknown -> the caller keeps everything (safe).
+    """
+    roots: list[str] = []
+    for i in range(0, len(hashes), batch):
+        chunk = hashes[i:i + batch]
+        try:
             r = subprocess.run(
                 ["git", "--git-dir=" + repo, "cat-file", "--batch-check"],
-                input="\n".join(sorted(hashes)) + "\n",
+                input="\n".join(chunk) + "\n",
                 capture_output=True,
                 text=True,
+                timeout=300,
             )
-            for line in r.stdout.splitlines():
-                parts = line.split()
-                if len(parts) >= 3:
-                    roots.append(parts[0])
-        keep: set[str] = set()
-        if roots:
+        except Exception as exc:
+            warn("git cat-file failed on %s (%s); keeping all its objects" % (repo, exc))
+            return None
+        if r.returncode != 0:
+            warn("git cat-file failed on %s (%s); keeping all its objects"
+                 % (repo, (r.stderr or "").strip()[:160]))
+            return None
+        for line in (r.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] != "missing":
+                roots.append(parts[0])
+    return roots
+
+
+def _git_rev_list_keep(repo: str, roots: list[str], batch: int = 500) -> set[str] | None:
+    """Objects reachable from roots. None = unknown -> keep everything (stay safe)."""
+    keep: set[str] = set()
+    for i in range(0, len(roots), batch):
+        chunk = roots[i:i + batch]
+        try:
             r = subprocess.run(
                 ["git", "--git-dir=" + repo, "rev-list", "--objects",
-                 "--no-object-names", *roots],
+                 "--no-object-names", *chunk],
                 capture_output=True,
                 text=True,
+                timeout=600,
             )
-            if r.returncode != 0:
-                log("      ! rev-list failed on %s: %s" % (repo, r.stderr.strip()[:160]))
-            keep = {line for line in r.stdout.splitlines() if line}
-        gone = [(n, fp) for n, fp in objs if n not in keep]
-        plan.append({
-            "repo": repo,
-            "worktree": worktree or "?",
-            "objects": len(objs),
-            "roots": len(roots),
-            "kept": len(objs) - len(gone),
-            "gone": gone,
-            "gone_bytes": sum(os.path.getsize(fp) for _, fp in gone),
-            "index": os.path.join(repo, "index"),
-        })
+        except Exception as exc:
+            warn("git rev-list failed on %s (%s); keeping all its objects" % (repo, exc))
+            return None
+        if r.returncode != 0:
+            warn("git rev-list failed on %s (%s); keeping all its objects"
+                 % (repo, (r.stderr or "").strip()[:160]))
+            return None
+        keep.update(line for line in (r.stdout or "").splitlines() if line)
+    return keep
+
+
+def snapshot_plan(cur: sqlite3.Cursor, snap_dir: str, protected: set[str]):
+    try:
+        hashes = snapshot_refs(cur, protected)
+    except Exception as exc:
+        warn("snapshot reference scan failed (%s); snapshots step skipped" % exc)
+        return [], 0
+    try:
+        repos = snapshot_repos(snap_dir)
+    except Exception as exc:
+        warn("cannot enumerate snapshot repos (%s); snapshots step skipped" % exc)
+        return [], len(hashes)
+    plan = []
+    for repo, worktree in repos:
+        label = worktree or repo
+        try:
+            objs = loose_objects(repo)
+            log("      analyzing %-52s objects=%d" % (label[:52], len(objs)))
+            all_names = {name for name, _fp in objs}  # fallback: unknown -> delete nothing
+            roots = _git_cat_file_roots(repo, sorted(hashes)) if hashes else []
+            if roots is None:
+                keep = all_names
+            else:
+                keep = _git_rev_list_keep(repo, roots) if roots else set()
+                if keep is None:
+                    keep = all_names  # unknown: delete nothing
+            gone = [(n, fp) for n, fp in objs if n not in keep]
+            plan.append({
+                "repo": repo,
+                "worktree": worktree or "?",
+                "objects": len(objs),
+                "roots": len(roots),
+                "kept": len(objs) - len(gone),
+                "gone": gone,
+                "gone_bytes": sum(safe_getsize(fp) for _, fp in gone),
+                "index": os.path.join(repo, "index"),
+            })
+        except Exception as exc:
+            # One broken snapshot repo (e.g. AntiBulo's) must never kill the run:
+            # it is simply skipped and reported.
+            warn("snapshot repo skipped: %s (%s)" % (label, exc))
+            continue
     return plan, len(hashes)
 
 
@@ -605,20 +787,20 @@ def apply_snapshot_plan(plan) -> tuple[int, int, int]:
         here = 0
         for _name, fp in p["gone"]:
             try:
-                freed += os.path.getsize(fp)
+                freed += safe_getsize(fp)
                 force_remove(fp)
                 removed += 1
                 here += 1
                 if removed % 25000 == 0:
                     log("      ... %s objects removed (%s)" % (f"{removed:,}", human(freed)))
-            except OSError as exc:
+            except Exception as exc:
                 errors += 1
                 if errors <= 5:
                     log("      ! could not delete %s: %s" % (fp, exc))
         if here and os.path.isfile(p["index"]):
             try:
                 force_remove(p["index"])
-            except OSError as exc:
+            except Exception as exc:
                 log("      ! could not delete %s: %s" % (p["index"], exc))
     return removed, freed, errors
 
@@ -650,7 +832,11 @@ def _copy_with_dots(src: str, dst: str) -> int:
 
 
 def apply_vacuum(db: str) -> None:
-    before = os.path.getsize(db)
+    try:
+        before = os.path.getsize(db)
+    except OSError as exc:
+        warn("cannot read opencode.db size (%s); vacuum skipped" % exc)
+        return
     try:
         disk_free = shutil.disk_usage(os.path.dirname(db)).free
     except OSError:
@@ -688,19 +874,26 @@ def apply_vacuum(db: str) -> None:
     if "error" in result:
         log("   !! vacuum failed: %s" % result["error"])
         return
-    after = os.path.getsize(db)
+    try:
+        after = os.path.getsize(db)
+    except OSError:
+        after = before
     log("   done in %.1fs: %s -> %s (freed %s)"
         % (time.time() - t0, human(before), human(after), human(max(0, before - after))))
 
 
 def plan_log(log_dir: str):
     files = []
-    if os.path.isdir(log_dir):
-        for name in os.listdir(log_dir):
-            fp = os.path.join(log_dir, name)
-            if os.path.isfile(fp):
-                files.append(fp)
-    return files, sum(os.path.getsize(f) for f in files)
+    try:
+        if os.path.isdir(log_dir):
+            for name in os.listdir(log_dir):
+                fp = os.path.join(log_dir, name)
+                if os.path.isfile(fp):
+                    files.append(fp)
+    except OSError as exc:
+        warn("cannot list log folder (%s)" % exc)
+        return [], 0
+    return files, sum(safe_getsize(f) for f in files)
 
 
 # --------------------------------------------------------------------------- #
@@ -712,9 +905,14 @@ def wizard(data_dir: str, drafts_path: str) -> dict | None:
     out_dir = os.path.join(data_dir, "tool-output")
     log_dir = os.path.join(data_dir, "log")
 
-    con = open_ro(db)
-    cur = con.cursor()
-    total_sessions = cur.execute("select count(*) from session_v2").fetchone()[0]
+    try:
+        con = open_ro(db)
+        cur = con.cursor()
+        total_sessions = cur.execute("select count(*) from session_v2").fetchone()[0]
+    except Exception as exc:
+        warn("cannot open opencode.db for inspection (%s)" % exc)
+        log("Nothing was touched.")
+        return None
     open_ids, info = read_open_sessions(drafts_path)
 
     rule("OPENCODE CLEANING WIZARD")
@@ -763,7 +961,21 @@ def wizard(data_dir: str, drafts_path: str) -> dict | None:
         log("   (this reads the whole database; a 10+ GB one can take a couple of minutes)")
         log("   (one dot every half second = working, not frozen)")
         t0 = time.time()
-        counts = scan_messages(cur)
+        try:
+            counts = scan_messages(cur)
+        except Exception as exc:
+            end_dots()
+            warn("conversation scan failed (%s)" % exc)
+            log("Nothing was touched.")
+            try:
+                cur.close()
+            except Exception:
+                pass
+            try:
+                con.close()
+            except Exception:
+                pass
+            return None
         end_dots()
         log("   done in %.1fs: %s messages in %s conversations."
             % (time.time() - t0, f"{sum(n for n, _ in counts.values()):,}", f"{len(counts):,}"))
@@ -772,8 +984,21 @@ def wizard(data_dir: str, drafts_path: str) -> dict | None:
     min_mb = 0.0
     selected: list = []
     if "history" in chosen:
-        protected0 = protect_set(cur, open_ids)
-        rows = build_history_rows(cur, counts, protected0)
+        try:
+            protected0 = protect_set(cur, open_ids)
+            rows = build_history_rows(cur, counts, protected0)
+        except Exception as exc:
+            warn("cannot list closed conversations (%s)" % exc)
+            log("Nothing was touched.")
+            try:
+                cur.close()
+            except Exception:
+                pass
+            try:
+                con.close()
+            except Exception:
+                pass
+            return None
 
         # ---- 2) extra conversations to keep ------------------------------- #
         rule("STEP 2  Closed conversations to KEEP (optional)")
@@ -790,7 +1015,13 @@ def wizard(data_dir: str, drafts_path: str) -> dict | None:
             piece = piece.strip()
             if not piece or piece in open_ids or piece in keep:
                 continue
-            if cur.execute("select 1 from session_v2 where id=?", (piece,)).fetchone():
+            try:
+                known_id = cur.execute("select 1 from session_v2 where id=?",
+                                       (piece,)).fetchone()
+            except Exception as exc:
+                log("      ! could not check id %s (%s)" % (piece, exc))
+                continue
+            if known_id:
                 keep.append(piece)
                 log("      + will be kept: %s" % piece)
             else:
@@ -857,7 +1088,11 @@ def wizard(data_dir: str, drafts_path: str) -> dict | None:
         log()
         log("   Analyzing snapshot repositories ...")
         if git_available():
-            snap_plan, snap_refs = snapshot_plan(cur, snap_dir, protect_set(cur, open_ids + keep))
+            try:
+                snap_plan, snap_refs = snapshot_plan(cur, snap_dir, protect_set(cur, open_ids + keep))
+            except Exception as exc:
+                warn("snapshot analysis failed (%s); snapshots step skipped" % exc)
+                snap_plan, snap_refs = [], 0
             end_dots()
         else:
             log("   ! git is not on PATH; this step will be skipped.")
@@ -865,8 +1100,12 @@ def wizard(data_dir: str, drafts_path: str) -> dict | None:
     # ---- tool outputs of the kept conversations (summary) ------------------- #
     tool_refs = None
     if "tool-output" in chosen:
-        tool_refs = protected_tool_refs(cur, protect_set(cur, open_ids + keep),
-                                        set(tool_files(out_dir)))
+        try:
+            tool_refs = protected_tool_refs(cur, protect_set(cur, open_ids + keep),
+                                            set(tool_files(out_dir)))
+        except Exception as exc:
+            warn("tool-output analysis failed (%s); step skipped" % exc)
+            tool_refs = None
 
     # ---- summary ------------------------------------------------------------ #
     rule("SUMMARY - WHAT WILL HAPPEN")
@@ -885,7 +1124,7 @@ def wizard(data_dir: str, drafts_path: str) -> dict | None:
         log("   snapshots   : %s unused objects (%s)" % (f"{doomed:,}", human(bytes_doomed)))
         log("                 %d snapshots of the kept conversations stay untouched" % snap_refs)
     if "vacuum" in chosen:
-        log("   vacuum      : compact opencode.db (%s)" % human(os.path.getsize(db)))
+        log("   vacuum      : compact opencode.db (%s)" % human(safe_getsize(db)))
     if "log" in chosen:
         lfiles, lsize = plan_log(log_dir)
         log("   log         : %d files (%s)" % (len(lfiles), human(lsize)))
@@ -895,8 +1134,14 @@ def wizard(data_dir: str, drafts_path: str) -> dict | None:
     log("   ALWAYS kept: %s open conversation(s)%s."
         % (f"{len(open_ids):,}", (" + %d you typed" % len(keep)) if keep else ""))
 
-    cur.close()
-    con.close()
+    try:
+        cur.close()
+    except Exception:
+        pass
+    try:
+        con.close()
+    except Exception:
+        pass
 
     log()
     if not ask_bool("Run now", True):
@@ -951,14 +1196,26 @@ def run(cfg: dict, data_dir: str, drafts_path: str) -> int:
     log_dir = os.path.join(data_dir, "log")
     targets = cfg["targets"]
 
-    con = open_ro(db)
-    cur = con.cursor()
-    open_ids, info = read_open_sessions(drafts_path)
-    keep = list(cfg.get("keep") or [])
-    known = lookup_sessions(cur, open_ids + keep)
-    unknown = [s for s in keep if s not in {k[0] for k in known}]
-    kept_ids = [k[0] for k in known]
-    protected = protect_set(cur, kept_ids)
+    try:
+        con = open_ro(db)
+        cur = con.cursor()
+        open_ids, info = read_open_sessions(drafts_path)
+        keep = list(cfg.get("keep") or [])
+        known = lookup_sessions(cur, open_ids + keep)
+        unknown = [s for s in keep if s not in {k[0] for k in known}]
+        kept_ids = [k[0] for k in known]
+        protected = protect_set(cur, kept_ids)
+    except Exception as exc:
+        warn("cannot open opencode.db (%s); nothing was deleted" % exc)
+        try:
+            cur.close()
+        except Exception:
+            pass
+        try:
+            con.close()
+        except Exception:
+            pass
+        return 1
 
     rule("CONVERSATIONS THAT WILL BE KEPT (%d)" % len(kept_ids))
     for sid, title, directory in known:
@@ -972,110 +1229,151 @@ def run(cfg: dict, data_dir: str, drafts_path: str) -> int:
 
     if cfg.get("backup"):
         rule("BACKUP COPY")
-        log("   copying %s -> %s" % (db, cfg["backup"]))
-        log("   (dots = still copying; a 10+ GB backup takes a while)")
-        os.makedirs(os.path.dirname(os.path.abspath(cfg["backup"])), exist_ok=True)
-        _copy_with_dots(db, cfg["backup"])
-        for suffix in ("-wal", "-shm"):
-            if os.path.isfile(db + suffix):
-                shutil.copy2(db + suffix, cfg["backup"] + suffix)
-        log("   done: %s" % human(os.path.getsize(cfg["backup"])))
+        try:
+            log("   copying %s -> %s" % (db, cfg["backup"]))
+            log("   (dots = still copying; a 10+ GB backup takes a while)")
+            os.makedirs(os.path.dirname(os.path.abspath(cfg["backup"])), exist_ok=True)
+            _copy_with_dots(db, cfg["backup"])
+            for suffix in ("-wal", "-shm"):
+                if os.path.isfile(db + suffix):
+                    shutil.copy2(db + suffix, cfg["backup"] + suffix)
+            log("   done: %s" % human(safe_getsize(cfg["backup"])))
+        except Exception as exc:
+            end_dots()
+            warn("backup failed (%s); continuing WITHOUT a backup copy" % exc)
 
-    cur.close()
-    con.close()
+    try:
+        cur.close()
+    except Exception:
+        pass
+    try:
+        con.close()
+    except Exception:
+        pass
 
     freed_total = 0
-    writable = sqlite3.connect(db, timeout=30)
+    try:
+        writable = sqlite3.connect(db, timeout=30)
+    except Exception as exc:
+        warn("cannot open opencode.db for writing (%s); nothing was deleted" % exc)
+        return 1
     attach_progress(writable)
     wcur = writable.cursor()
 
     if "history" in targets:
         rule("DELETING CLOSED-CONVERSATION HISTORY")
-        selected = cfg.get("selected")
-        if selected is None:
-            log("   scanning conversations ... (dots = working)")
-            t0 = time.time()
-            counts = scan_messages(wcur)
+        try:
+            selected = cfg.get("selected")
+            if selected is None:
+                log("   scanning conversations ... (dots = working)")
+                t0 = time.time()
+                counts = scan_messages(wcur)
+                end_dots()
+                log("   scan finished in %.1fs" % (time.time() - t0))
+                rows = build_history_rows(wcur, counts, protected)
+                selected = [r for r in rows if r[2] / 1048576.0 >= cfg["min_mb"]]
+            log("   conversations affected : %s" % f"{len(selected):,}")
+            log("   messages               : %s" % f"{sum(r[1] for r in selected):,}")
+            log("   data                   : %s" % human(sum(r[2] for r in selected)))
+            for sid, n, size, title in selected[:10]:
+                log("      %-34s %9s  %6d msgs  %s" % (sid, human(size), n, (title or "")[:34]))
+            if selected:
+                apply_history(wcur, selected, cfg["purge_sessions"])
+                writable.commit()
+                freed_total += sum(r[2] for r in selected)
+                log("   -> deleted%s"
+                    % (" (session rows too)" if cfg["purge_sessions"] else ""))
+            else:
+                log("   (nothing to delete)")
+        except Exception as exc:
             end_dots()
-            log("   scan finished in %.1fs" % (time.time() - t0))
-            rows = build_history_rows(wcur, counts, protected)
-            selected = [r for r in rows if r[2] / 1048576.0 >= cfg["min_mb"]]
-        log("   conversations affected : %s" % f"{len(selected):,}")
-        log("   messages               : %s" % f"{sum(r[1] for r in selected):,}")
-        log("   data                   : %s" % human(sum(r[2] for r in selected)))
-        for sid, n, size, title in selected[:10]:
-            log("      %-34s %9s  %6d msgs  %s" % (sid, human(size), n, (title or "")[:34]))
-        if selected:
-            apply_history(wcur, selected, cfg["purge_sessions"])
-            writable.commit()
-            freed_total += sum(r[2] for r in selected)
-            log("   -> deleted%s"
-                % (" (session rows too)" if cfg["purge_sessions"] else ""))
-        else:
-            log("   (nothing to delete)")
+            try:
+                writable.rollback()
+            except Exception:
+                pass
+            warn("history deletion failed (%s); step skipped" % exc)
 
     if "tool-output" in targets:
         rule("DELETING UNUSED TOOL OUTPUTS")
-        referenced = protected_tool_refs(wcur, protected, set(tool_files(out_dir)))
-        orphans, size, total = plan_tool_output(out_dir, referenced)
-        log("   total files      : %d" % total)
-        log("   unused (orphans) : %d (%s)" % (len(orphans), human(size)))
-        done = freed = 0
-        for fp in orphans:
-            try:
-                s = os.path.getsize(fp)
-                force_remove(fp)
-                done += 1
-                freed += s
-            except OSError as exc:
-                log("      ! %s: %s" % (fp, exc))
-        freed_total += freed
-        log("   -> deleted %d (%s)" % (done, human(freed)))
+        try:
+            referenced = protected_tool_refs(wcur, protected, set(tool_files(out_dir)))
+            orphans, size, total = plan_tool_output(out_dir, referenced)
+            log("   total files      : %d" % total)
+            log("   unused (orphans) : %d (%s)" % (len(orphans), human(size)))
+            done = freed = 0
+            for fp in orphans:
+                try:
+                    s = safe_getsize(fp)
+                    force_remove(fp)
+                    done += 1
+                    freed += s
+                except Exception as exc:
+                    log("      ! %s: %s" % (fp, exc))
+            freed_total += freed
+            log("   -> deleted %d (%s)" % (done, human(freed)))
+        except Exception as exc:
+            warn("tool-output deletion failed (%s); step skipped" % exc)
 
     if "snapshots" in targets:
         rule("PRUNING SNAPSHOT OBJECTS")
-        if not git_available():
-            log("   ! git is not on PATH; step skipped.")
-        else:
-            plan = cfg.get("snap_plan")
-            nrefs = cfg.get("snap_refs", 0)
-            if plan is None:
-                log("   analyzing snapshot repositories ...")
-                plan, nrefs = snapshot_plan(wcur, snap_dir, protected)
-                end_dots()
-            log("   snapshots referenced by the kept conversations: %d" % nrefs)
-            for p in plan:
-                if p["objects"]:
-                    log("   %-38s objects=%-6d roots=%-4d keep=%-6d prune=%-6d %s"
-                        % (p["worktree"], p["objects"], p["roots"], p["kept"],
-                           len(p["gone"]), human(p["gone_bytes"])))
-            removed, freed, errors = apply_snapshot_plan(plan)
-            freed_total += freed
-            log("   -> deleted %s objects (%s), %d errors"
-                % (f"{removed:,}", human(freed), errors))
+        try:
+            if not git_available():
+                log("   ! git is not on PATH; step skipped.")
+            else:
+                plan = cfg.get("snap_plan")
+                nrefs = cfg.get("snap_refs", 0)
+                if plan is None:
+                    log("   analyzing snapshot repositories ...")
+                    plan, nrefs = snapshot_plan(wcur, snap_dir, protected)
+                    end_dots()
+                log("   snapshots referenced by the kept conversations: %d" % nrefs)
+                for p in plan:
+                    if p["objects"]:
+                        log("   %-38s objects=%-6d roots=%-4d keep=%-6d prune=%-6d %s"
+                            % (p["worktree"], p["objects"], p["roots"], p["kept"],
+                               len(p["gone"]), human(p["gone_bytes"])))
+                removed, freed, errors = apply_snapshot_plan(plan)
+                freed_total += freed
+                log("   -> deleted %s objects (%s), %d errors"
+                    % (f"{removed:,}", human(freed), errors))
+        except Exception as exc:
+            end_dots()
+            warn("snapshot pruning failed (%s); step skipped" % exc)
 
-    wcur.close()
-    writable.close()
+    try:
+        wcur.close()
+    except Exception:
+        pass
+    try:
+        writable.close()
+    except Exception:
+        pass
 
     if "vacuum" in targets:
         rule("COMPACTING opencode.db")
-        apply_vacuum(db)
+        try:
+            apply_vacuum(db)
+        except Exception as exc:
+            warn("vacuum failed (%s); step skipped" % exc)
 
     if "log" in targets:
         rule("DELETING LOGS")
-        files, size = plan_log(log_dir)
-        log("   files : %d (%s)" % (len(files), human(size)))
-        done = freed = 0
-        for fp in files:
-            try:
-                s = os.path.getsize(fp)
-                force_remove(fp)
-                done += 1
-                freed += s
-            except OSError as exc:
-                log("      ! could not delete %s: %s" % (fp, exc))
-        freed_total += freed
-        log("   -> deleted %d (%s)" % (done, human(freed)))
+        try:
+            files, size = plan_log(log_dir)
+            log("   files : %d (%s)" % (len(files), human(size)))
+            done = freed = 0
+            for fp in files:
+                try:
+                    s = safe_getsize(fp)
+                    force_remove(fp)
+                    done += 1
+                    freed += s
+                except Exception as exc:
+                    log("      ! could not delete %s: %s" % (fp, exc))
+            freed_total += freed
+            log("   -> deleted %d (%s)" % (done, human(freed)))
+        except Exception as exc:
+            warn("log deletion failed (%s); step skipped" % exc)
 
     if "vacuum" not in targets and freed_total:
         rule("NOTICE")
@@ -1085,7 +1383,7 @@ def run(cfg: dict, data_dir: str, drafts_path: str) -> int:
     rule("SUMMARY")
     log("   disk space freed (approx.) : %s" % human(freed_total))
     if os.path.isfile(db):
-        log("   current opencode.db size   : %s" % human(os.path.getsize(db)))
+        log("   current opencode.db size   : %s" % human(safe_getsize(db)))
     for name in ("snapshot", "tool-output", "log"):
         path = os.path.join(data_dir, name)
         if os.path.isdir(path):
@@ -1145,10 +1443,22 @@ def main() -> int:
             rule("OPENCODE CLEANER")
             log("data: %s" % data_dir)
             if not ensure_preflight(data_dir, args.force, interactive=True):
+                pause_before_exit("Press any key to close...")
                 return 1
-            cfg = wizard(data_dir, drafts_path)
+            try:
+                cfg = wizard(data_dir, drafts_path)
+            except Exception as exc:
+                end_dots()
+                warn("wizard failed (%s); nothing was deleted" % exc)
+                traceback.print_exc()
+                cfg = None
             if cfg is not None:
-                run(cfg, data_dir, drafts_path)
+                try:
+                    run(cfg, data_dir, drafts_path)
+                except Exception as exc:
+                    end_dots()
+                    warn("cleaning failed (%s)" % exc)
+                    traceback.print_exc()
             log()
             if not wait_key("Press any key to run again (Esc to quit)..."):
                 break
@@ -1183,50 +1493,66 @@ def main() -> int:
 
     if not args.apply:
         # dry run: report without touching anything
-        con = open_ro(os.path.join(data_dir, "opencode.db"))
-        cur = con.cursor()
-        open_ids, info = read_open_sessions(drafts_path)
-        kept_raw = open_ids + cfg["keep"]
-        protected = protect_set(cur, kept_raw)
-        rule("DRY RUN - NOTHING IS DELETED")
-        for sid, title, directory in lookup_sessions(cur, kept_raw):
-            log("  %s  %-46s %s" % (sid, directory,
-                                    ((info.get(sid) or {}).get("title") or title)[:38]))
-        log("  kept conversations (+ancestors/forks): %d" % len(protected))
+        con = None
+        cur = None
+        try:
+            con = open_ro(os.path.join(data_dir, "opencode.db"))
+            cur = con.cursor()
+            open_ids, info = read_open_sessions(drafts_path)
+            kept_raw = open_ids + cfg["keep"]
+            protected = protect_set(cur, kept_raw)
+            rule("DRY RUN - NOTHING IS DELETED")
+            for sid, title, directory in lookup_sessions(cur, kept_raw):
+                log("  %s  %-46s %s" % (sid, directory,
+                                        ((info.get(sid) or {}).get("title") or title)[:38]))
+            log("  kept conversations (+ancestors/forks): %d" % len(protected))
 
-        counts = None
-        if "history" in targets or "tool-output" in targets:
-            log("   scanning conversations ... (dots = working)")
-            t0 = time.time()
-            counts = scan_messages(cur)
-            end_dots()
-            log("   scan finished in %.1fs" % (time.time() - t0))
-        if "history" in targets:
-            rows = build_history_rows(cur, counts, protected)
-            selected = [r for r in rows if r[2] / 1048576.0 >= cfg["min_mb"]]
-            log("   history     : would delete %s messages from %s closed conversations (%s)"
-                % (f"{sum(r[1] for r in selected):,}", f"{len(selected):,}",
-                   human(sum(r[2] for r in selected))))
-            if cfg["purge_sessions"]:
-                log("                 session rows would be deleted too")
-        if "tool-output" in targets:
-            tool_refs = protected_tool_refs(cur, protected, set(tool_files(os.path.join(data_dir, "tool-output"))))
-            orphans, size, total = plan_tool_output(os.path.join(data_dir, "tool-output"), tool_refs)
-            log("   tool-output : %d unused files of %d (%s)" % (len(orphans), total, human(size)))
-        if "snapshots" in targets:
-            if git_available():
-                plan, nrefs = snapshot_plan(cur, os.path.join(data_dir, "snapshot"), protected)
+            counts = None
+            if "history" in targets or "tool-output" in targets:
+                log("   scanning conversations ... (dots = working)")
+                t0 = time.time()
+                counts = scan_messages(cur)
                 end_dots()
-                doomed = sum(len(p["gone"]) for p in plan)
-                log("   snapshots   : %d referenced | would delete %s objects (%s)"
-                    % (nrefs, f"{doomed:,}", human(sum(p["gone_bytes"] for p in plan))))
-            else:
-                log("   snapshots   : ! git not available; step skipped")
-        if "log" in targets:
-            files, size = plan_log(os.path.join(data_dir, "log"))
-            log("   log         : would delete %d files (%s)" % (len(files), human(size)))
-        cur.close()
-        con.close()
+                log("   scan finished in %.1fs" % (time.time() - t0))
+            if "history" in targets:
+                rows = build_history_rows(cur, counts, protected)
+                selected = [r for r in rows if r[2] / 1048576.0 >= cfg["min_mb"]]
+                log("   history     : would delete %s messages from %s closed conversations (%s)"
+                    % (f"{sum(r[1] for r in selected):,}", f"{len(selected):,}",
+                       human(sum(r[2] for r in selected))))
+                if cfg["purge_sessions"]:
+                    log("                 session rows would be deleted too")
+            if "tool-output" in targets:
+                tool_refs = protected_tool_refs(cur, protected, set(tool_files(os.path.join(data_dir, "tool-output"))))
+                orphans, size, total = plan_tool_output(os.path.join(data_dir, "tool-output"), tool_refs)
+                log("   tool-output : %d unused files of %d (%s)" % (len(orphans), total, human(size)))
+            if "snapshots" in targets:
+                if git_available():
+                    plan, nrefs = snapshot_plan(cur, os.path.join(data_dir, "snapshot"), protected)
+                    end_dots()
+                    doomed = sum(len(p["gone"]) for p in plan)
+                    log("   snapshots   : %d referenced | would delete %s objects (%s)"
+                        % (nrefs, f"{doomed:,}", human(sum(p["gone_bytes"] for p in plan))))
+                else:
+                    log("   snapshots   : ! git not available; step skipped")
+            if "log" in targets:
+                files, size = plan_log(os.path.join(data_dir, "log"))
+                log("   log         : would delete %d files (%s)" % (len(files), human(size)))
+        except Exception as exc:
+            end_dots()
+            warn("dry run failed (%s)" % exc)
+            return 1
+        finally:
+            try:
+                if cur is not None:
+                    cur.close()
+            except Exception:
+                pass
+            try:
+                if con is not None:
+                    con.close()
+            except Exception:
+                pass
         log()
         rule("DRY RUN DONE")
         log("   nothing was deleted. Run again with --apply to really execute it.")
@@ -1241,7 +1567,13 @@ def main() -> int:
             log("canceled by the user; nothing was touched.")
             return 0
 
-    return run(cfg, data_dir, drafts_path)
+    try:
+        return run(cfg, data_dir, drafts_path)
+    except Exception as exc:
+        end_dots()
+        warn("cleaning failed (%s)" % exc)
+        traceback.print_exc()
+        return 1
 
 
 if __name__ == "__main__":
@@ -1250,3 +1582,12 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         log("\ninterrupted by the user")
         sys.exit(130)
+    except Exception:
+        # Last-resort net: show what happened and keep the window open so the
+        # message can be read instead of closing on the user's face.
+        traceback.print_exc()
+        try:
+            pause_before_exit()
+        except Exception:
+            pass
+        sys.exit(1)

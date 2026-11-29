@@ -96,6 +96,13 @@ python clean_opencode.py --force                        # ignore the OpenCode/bu
 - Python 3.9+ (`python` on PATH)
 - `git` on PATH only for the `snapshots` step
 
+## If something fails
+
+The cleaner runs in resilient mode: if one step (or one snapshot repo) fails,
+it reports the reason as `! ...` and continues with everything else instead of
+closing. The window always stays open (and `Start OpenCode Cleaner.cmd` ends
+with `pause`), so the messages can actually be read.
+
 ## How it works (short version)
 
 - Open-tab protection: reads the `state` table of the desktop app's `drafts.sqlite`

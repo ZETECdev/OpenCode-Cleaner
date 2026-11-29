@@ -1,0 +1,6 @@
+# local backup copies created by the wizard (never commit 10+ GB databases)
+backup-opencode-*.db
+backup-opencode-*.db-wal
+backup-opencode-*.db-shm
+__pycache__/
+*.pyc
